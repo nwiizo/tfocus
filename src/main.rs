@@ -14,83 +14,48 @@ use crate::display::Display;
 use crate::error::{Result, TfocusError};
 use crate::project::TerraformProject;
 use crate::selector::{SelectItem, Selector};
-use crate::types::{Resource, Target};
+use crate::types::Target;
 
-#[derive(Debug)]
-enum SelectionItem {
-    File(usize, std::path::PathBuf),
-    Module(usize, String),
-    Resource(usize, Resource),
-}
-
-fn create_selection_items(selection_items: &[SelectionItem]) -> Vec<SelectItem> {
-    selection_items
-        .iter()
-        .map(|item| {
-            let (display, search_text) = match item {
-                SelectionItem::File(idx, path) => {
-                    let path_str = path.display().to_string();
-                    (
-                        format!("{:4} {:15} {}", idx, "[File]", path_str),
-                        path_str.clone(),
-                    )
-                }
-                SelectionItem::Module(idx, name) => (
-                    format!("{:4} {:15} {}", idx, "[Module]", name),
-                    name.clone(),
-                ),
-                SelectionItem::Resource(idx, resource) => {
-                    let resource_str = if resource.is_module {
-                        format!("module.{}", resource.name)
-                    } else {
-                        format!("{}.{}", resource.resource_type, resource.name)
-                    };
-                    (
-                        format!(
-                            "{:4} {:15} {}",
-                            idx,
-                            if resource.is_module {
-                                "[Module]"
-                            } else {
-                                "[Resource]"
-                            },
-                            resource_str
-                        ),
-                        resource_str,
-                    )
-                }
-            };
-            SelectItem {
-                display,
-                search_text,
-                data: match item {
-                    SelectionItem::File(_, path) => {
-                        format!("f:{}", path.display())
-                    }
-                    SelectionItem::Module(_, name) => {
-                        format!("m:{}", name)
-                    }
-                    SelectionItem::Resource(_, resource) => {
-                        if resource.is_module {
-                            format!("m:{}", resource.name)
-                        } else {
-                            format!("r:{}.{}", resource.resource_type, resource.name)
-                        }
-                    }
-                },
-            }
-        })
-        .collect()
+fn selection_items(project: &TerraformProject, root: &Path) -> Vec<SelectItem<Target>> {
+    let relative = |file: &Path| {
+        file.strip_prefix(root)
+            .unwrap_or(file)
+            .display()
+            .to_string()
+    };
+    let mut items = Vec::new();
+    for path in project.get_unique_files() {
+        let search_text = relative(&path);
+        items.push(SelectItem {
+            display: format!("{:4} {:12} {search_text}", items.len() + 1, "[File]"),
+            search_text,
+            data: Target::File(path),
+        });
+    }
+    for resource in project.get_all_resources() {
+        let kind = if resource.is_module {
+            "[Module]"
+        } else {
+            "[Resource]"
+        };
+        let search_text = format!(
+            "{}  {}",
+            relative(&resource.file_path),
+            resource.full_name()
+        );
+        items.push(SelectItem {
+            display: format!("{:4} {kind:12} {search_text}", items.len() + 1),
+            search_text,
+            data: Target::Declaration(resource),
+        });
+    }
+    items
 }
 
 fn main() -> Result<()> {
-    // setting env
-    env_logger::init();
     let cli = Cli::parse();
-
-    if cli.verbose {
-        std::env::set_var("RUST_LOG", "debug");
-    }
+    let level = if cli.verbose { "debug" } else { "error" };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).init();
 
     // Parse the Terraform project
     let project = match TerraformProject::parse_directory(Path::new(&cli.path)) {
@@ -103,69 +68,32 @@ fn main() -> Result<()> {
         Err(e) => return Err(e),
     };
 
-    // Collect all targets
-    let mut selection_items = Vec::new();
-    let mut current_index = 1;
-
-    // add files
-    for file in project.get_unique_files() {
-        selection_items.push(SelectionItem::File(current_index, file));
-        current_index += 1;
-    }
-
-    // add modules
-    for module in project.get_modules() {
-        selection_items.push(SelectionItem::Module(current_index, module));
-        current_index += 1;
-    }
-
-    // add resources
-    for resource in project.get_all_resources() {
-        selection_items.push(SelectionItem::Resource(current_index, resource));
-        current_index += 1;
-    }
-
-    // Initialize and run the selector
-    let selector_items = create_selection_items(&selection_items);
-    let mut selector = Selector::new(selector_items);
-
-    let selected = match selector.run()? {
-        Some(data) => data,
-        None => {
-            println!("\nOperation cancelled");
-            std::process::exit(0);
+    if cli.non_interactive {
+        let mut rows = Vec::new();
+        for resource in project.get_all_resources() {
+            let file = resource
+                .file_path
+                .strip_prefix(&cli.path)
+                .unwrap_or(&resource.file_path);
+            rows.push(format!("{}\t{}", file.display(), resource.full_name()));
         }
-    };
-
-    // Analysis of the selected item
-    let target = if let Some(stripped) = selected.strip_prefix("f:") {
-        let path = Path::new(stripped).to_path_buf();
-        Target::File(path)
-    } else if let Some(stripped) = selected.strip_prefix("m:") {
-        Target::Module(stripped.to_string())
-    } else if let Some(stripped) = selected.strip_prefix("r:") {
-        let parts: Vec<&str> = stripped.split('.').collect();
-        if parts.len() != 2 {
-            return Err(TfocusError::InvalidTargetSelection);
+        rows.sort();
+        for row in rows {
+            println!("{row}");
         }
-        Target::Resource(parts[0].to_string(), parts[1].to_string())
-    } else {
-        return Err(TfocusError::InvalidTargetSelection);
-    };
-
-    // Get the resources for the selected target
-    let resources = match &target {
-        Target::File(path) => project.get_resources_by_target(&Target::File(path.clone())),
-        Target::Module(name) => project.get_resources_by_target(&Target::Module(name.clone())),
-        Target::Resource(resource_type, name) => {
-            project.get_resources_by_target(&Target::Resource(resource_type.clone(), name.clone()))
-        }
-    };
-
-    if resources.is_empty() {
-        println!("\nNo resources found for the selected target.");
         return Ok(());
     }
+
+    let items = selection_items(&project, &cli.path);
+    if items.is_empty() {
+        println!("No resource or module declarations found.");
+        return Ok(());
+    }
+    let Some(target) = Selector::new(items).run()? else {
+        println!("\nOperation cancelled");
+        return Ok(());
+    };
+    let resources = project.get_resources_by_target(&target);
 
     Display::print_header("\nSelected resources:");
     for resource in &resources {
@@ -174,5 +102,32 @@ fn main() -> Result<()> {
 
     println!();
     // Execute the selected resources
-    executor::execute_with_resources(&resources)
+    executor::execute_with_resources(&resources, cli.operation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choosing_the_dev_module_cannot_include_the_prod_module() {
+        let dir = tempfile::tempdir().unwrap();
+        for root in ["dev", "prod"] {
+            let path = dir.path().join(root);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("main.tf"), "module \"app\" {}\n").unwrap();
+        }
+        let project = TerraformProject::parse_directory(dir.path()).unwrap();
+        let items = selection_items(&project, dir.path());
+        assert_eq!(items.len(), 4);
+        let item = items
+            .iter()
+            .find(|item| {
+                item.search_text.contains("dev") && item.search_text.contains("module.app")
+            })
+            .unwrap();
+        let selected = project.get_resources_by_target(&item.data);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].file_path, dir.path().join("dev/main.tf"));
+    }
 }

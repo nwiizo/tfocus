@@ -43,6 +43,5 @@ impl Resource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     File(PathBuf),
-    Module(String),
-    Resource(String, String),
+    Declaration(Resource),
 }

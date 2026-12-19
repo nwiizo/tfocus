@@ -2,7 +2,7 @@ use log::{debug, error};
 use std::env;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::cli::Operation;
@@ -12,23 +12,24 @@ use crate::selector::{SelectItem, Selector};
 use crate::types::Resource;
 
 /// Stores the child process ID for signal handling
-static mut CHILD_PID: Option<u32> = None;
+static CHILD_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Main entry point for executing Terraform commands on selected resources
-pub fn execute_with_resources(resources: &[Resource]) -> Result<()> {
-    let running = setup_signal_handler()?;
-    let target_options = create_target_options(resources)?;
-    let operation = select_operation()?;
+pub fn execute_with_resources(resources: &[Resource], operation: Option<Operation>) -> Result<()> {
     let working_dir = get_working_directory(resources)?;
+    let target_options = create_target_options(resources)?;
+    let operation = match operation {
+        Some(operation) => operation,
+        None => select_operation()?,
+    };
+    let running = setup_signal_handler()?;
 
     let result =
         execute_terraform_command(&operation, &target_options, working_dir, running.clone())?;
 
     // If plan was successful, suggest terraform apply with the same targets
     if result && matches!(operation, Operation::Plan) {
-        Display::print_header("\nTo apply these changes, run:");
-        let terraform_command = format!("terraform apply {}", target_options.join(" "));
-        println!("  {}", terraform_command);
+        Display::print_header("\nReview the targeted plan before applying changes.");
     }
 
     Ok(())
@@ -41,21 +42,13 @@ fn setup_signal_handler() -> Result<Arc<AtomicBool>> {
 
     ctrlc::set_handler(move || {
         r.store(false, Ordering::SeqCst);
-        unsafe {
-            if let Some(pid) = CHILD_PID {
-                Display::print_header("\nReceived Ctrl+C, terminating...");
-                #[cfg(unix)]
-                {
-                    use nix::sys::signal::{self, Signal};
-                    use nix::unistd::Pid;
-                    let _ = signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
-                }
-                #[cfg(windows)]
-                {
-                    // Additional Windows termination logic here if needed.
-                    use windows::Win32::Foundation::HANDLE;
-                    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess};
-                }
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{self, Signal};
+            use nix::unistd::Pid;
+            let pid = CHILD_PID.load(Ordering::SeqCst);
+            if pid != 0 {
+                let _ = signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
             }
         }
     })
@@ -86,22 +79,18 @@ fn select_operation() -> Result<Operation> {
         SelectItem {
             display: "plan  - Show changes to be made".to_string(),
             search_text: "plan terraform show changes".to_string(),
-            data: "1".to_string(),
+            data: Operation::Plan,
         },
         SelectItem {
             display: "apply - Execute the planned changes".to_string(),
             search_text: "apply terraform execute changes".to_string(),
-            data: "2".to_string(),
+            data: Operation::Apply,
         },
     ];
 
     let mut selector = Selector::new(items);
     match selector.run()? {
-        Some(input) => match input.as_str() {
-            "1" => Ok(Operation::Plan),
-            "2" => Ok(Operation::Apply),
-            _ => Err(TfocusError::InvalidOperation(input)),
-        },
+        Some(operation) => Ok(operation),
         None => {
             println!("\nOperation cancelled");
             std::process::exit(0);
@@ -109,12 +98,18 @@ fn select_operation() -> Result<Operation> {
     }
 }
 
-/// Gets the working directory from the first resource
+/// Terraform addresses are relative to one root module.
 fn get_working_directory(resources: &[Resource]) -> Result<&Path> {
-    resources
+    let root = resources
         .first()
-        .map(|r| r.file_path.parent().unwrap_or(Path::new(".")))
-        .ok_or_else(|| TfocusError::ParseError("No resources specified".to_string()))
+        .and_then(|r| r.file_path.parent())
+        .ok_or_else(|| TfocusError::ParseError("No working directory".to_string()))?;
+    if resources.iter().any(|r| r.file_path.parent() != Some(root)) {
+        return Err(TfocusError::ParseError(
+            "Selection spans multiple directories. Use --path to choose one root.".into(),
+        ));
+    }
+    Ok(root)
 }
 
 /// Executes the Terraform command with the specified options
@@ -130,13 +125,7 @@ fn execute_terraform_command(
     let mut command = Command::new(&terraform_binary);
     command.arg(operation.to_string()).current_dir(working_dir);
 
-    for target in target_options {
-        command.arg(target);
-    }
-
-    if matches!(operation, Operation::Apply) {
-        command.arg("-auto-approve");
-    }
+    command.args(target_options);
 
     let command_str = format!(
         "{} {} {}",
@@ -144,12 +133,7 @@ fn execute_terraform_command(
         operation,
         target_options.join(" "),
     );
-    let command_str = if matches!(operation, Operation::Apply) {
-        format!("{} -auto-approve", command_str)
-    } else {
-        command_str
-    };
-
+    println!("Working directory: {}", working_dir.display());
     Display::print_command(&command_str);
     debug!(
         "Executing terraform command in directory: {:?}",
@@ -161,11 +145,10 @@ fn execute_terraform_command(
         .spawn()
         .map_err(|e| TfocusError::CommandExecutionError(e.to_string()))?;
 
-    unsafe {
-        CHILD_PID = Some(child.id());
-    }
-
-    match child.wait() {
+    CHILD_PID.store(child.id(), Ordering::SeqCst);
+    let status = child.wait();
+    CHILD_PID.store(0, Ordering::SeqCst);
+    match status {
         Ok(status) if status.success() => {
             if running.load(Ordering::SeqCst) {
                 debug!("Terraform command executed successfully");
@@ -220,5 +203,9 @@ mod tests {
         let options = create_target_options(&resources).unwrap();
         assert_eq!(options[0], "-target=aws_instance.web");
         assert_eq!(options[1], "-target=aws_instance.app[0]");
+        let mut mixed = resources;
+        mixed[0].file_path = PathBuf::from("dev/main.tf");
+        mixed[1].file_path = PathBuf::from("prod/main.tf");
+        assert!(get_working_directory(&mixed).is_err());
     }
 }

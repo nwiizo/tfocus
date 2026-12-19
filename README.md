@@ -38,6 +38,20 @@ cargo install --git https://github.com/nwiizo/tfocus
 
 ## Usage 🎮
 
+Run `tfocus --path infra --non-interactive` to see the relative file path
+and address of each detected declaration, separated by a tab. This mode
+never starts Terraform. It skips symlinks, Git metadata and Terraform caches.
+The scan parses top-level resource and module blocks in `.tf` files without
+evaluating expressions. It skips comments and examples inside strings. A
+syntax error stops the scan before it prints any rows. The inventory does
+not read state or expand dynamic instances. Check the root before planning.
+
+Run `tfocus --path infra/dev --operation plan` to select a target in that
+directory. Filter by path or address. When two directories declare the
+same address, each entry selects only the declaration in its own directory.
+A selection spanning several roots stops before execution.
+Applying keeps Terraform's own approval prompt. See the [roadmap](ROADMAP.md).
+
 ```bash
 cd your-terraform-project
 tfocus

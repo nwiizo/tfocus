@@ -16,8 +16,8 @@ pub struct Cli {
     #[arg(short, long)]
     pub verbose: bool,
 
-    /// Non-interactive mode
-    #[arg(short, long)]
+    /// List file paths and addresses without invoking Terraform
+    #[arg(short, long, conflicts_with = "operation")]
     pub non_interactive: bool,
 }
 

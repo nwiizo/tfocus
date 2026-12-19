@@ -10,14 +10,14 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use std::io::{stdout, Write};
 
-pub struct SelectItem {
+pub struct SelectItem<T> {
     pub display: String,     // 表示用の文字列
     pub search_text: String, // 検索用の文字列
-    pub data: String,        // 選択時に返すデータ
+    pub data: T,             // 選択時に返すデータ
 }
 
-pub struct Selector {
-    items: Vec<SelectItem>,
+pub struct Selector<T> {
+    items: Vec<SelectItem<T>>,
     query: String,
     selected: usize,
     filtered_items: Vec<usize>,
@@ -25,8 +25,8 @@ pub struct Selector {
     window_size: usize,
 }
 
-impl Selector {
-    pub fn new(items: Vec<SelectItem>) -> Self {
+impl<T: Clone> Selector<T> {
+    pub fn new(items: Vec<SelectItem<T>>) -> Self {
         let filtered_items: Vec<usize> = (0..items.len()).collect();
         Self {
             items,
@@ -130,7 +130,7 @@ impl Selector {
         execute!(
             stdout,
             style::Print(&status),
-            cursor::MoveToColumn(term_width - help.len() as u16),
+            cursor::MoveToColumn(term_width.saturating_sub(help.len() as u16)),
             style::Print(help),
             cursor::MoveToNextLine(1)
         )?;
@@ -139,7 +139,7 @@ impl Selector {
         Ok(())
     }
 
-    pub fn run(&mut self) -> Result<Option<String>> {
+    pub fn run(&mut self) -> Result<Option<T>> {
         terminal::enable_raw_mode()?;
         execute!(stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
 
@@ -151,7 +151,7 @@ impl Selector {
         result
     }
 
-    fn run_loop(&mut self) -> Result<Option<String>> {
+    fn run_loop(&mut self) -> Result<Option<T>> {
         loop {
             self.render_screen()?;
 

@@ -1,5 +1,4 @@
 use log::debug;
-use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,15 +27,12 @@ impl TerraformProject {
             let entry = entry.map_err(TfocusError::Io)?;
             let path = entry.path();
 
-            if path.is_file() {
-                if path.extension().is_some_and(|ext| ext == "tf")
-                    && !path.to_string_lossy().contains("/.terraform/")
-                {
-                    tf_files.push(path);
-                }
-            } else if path.is_dir()
-                && !path.to_string_lossy().contains("/.terraform/")
-                && !path.to_string_lossy().contains("/.git/")
+            let kind = entry.file_type()?;
+            if kind.is_file() && path.extension().is_some_and(|ext| ext == "tf") {
+                tf_files.push(path);
+            } else if kind.is_dir()
+                && entry.file_name() != ".terraform"
+                && entry.file_name() != ".git"
             {
                 tf_files.extend(Self::find_terraform_files(&path)?);
             }
@@ -54,16 +50,6 @@ impl TerraformProject {
             return Err(TfocusError::NoTerraformFiles);
         }
 
-        println!("\nFound Terraform files:");
-        for file in &tf_files {
-            if let Ok(rel_path) = file.strip_prefix(path) {
-                println!("  {}", rel_path.display());
-            } else {
-                println!("  {}", file.display());
-            }
-        }
-        println!();
-
         for file_path in tf_files {
             project.parse_file(&file_path)?;
         }
@@ -76,45 +62,30 @@ impl TerraformProject {
         let content = fs::read_to_string(path).map_err(TfocusError::Io)?;
         debug!("Parsing file: {:?}", path);
 
-        // Parse resources with improved regex pattern
-        let resource_regex =
-            Regex::new(r#"(?m)^\s*resource\s+"([^"]+)"\s+"([^"]+)"\s*\{(?s:.*?)\n\s*\}"#)
-                .map_err(TfocusError::RegexError)?;
-
-        for cap in resource_regex.captures_iter(&content) {
-            let full_block = cap.get(0).unwrap().as_str();
-            let has_count = full_block.contains("count =") || full_block.contains("count=");
-            let has_for_each =
-                full_block.contains("for_each =") || full_block.contains("for_each=");
-
+        // Keep source text out of diagnostics. It can contain credentials.
+        let body = hcl::parse(&content).map_err(|_| {
+            TfocusError::ParseError(format!("{} contains invalid HCL", path.display()))
+        })?;
+        for block in body.blocks() {
+            let (resource_type, name) = match (block.identifier(), block.labels()) {
+                ("resource", [kind, name]) => (kind.as_str(), name.as_str()),
+                ("module", [name]) => ("", name.as_str()),
+                (kind @ ("resource" | "module"), _) => {
+                    return Err(TfocusError::ParseError(format!(
+                        "{} has invalid labels for {kind}",
+                        path.display()
+                    )));
+                }
+                _ => continue,
+            };
+            let has_attribute = |key: &str| block.body().attributes().any(|attr| attr.key() == key);
             self.resources.push(Resource {
-                resource_type: cap[1].to_string(),
-                name: cap[2].to_string(),
-                is_module: false,
+                resource_type: resource_type.to_owned(),
+                name: name.to_owned(),
+                is_module: block.identifier() == "module",
                 file_path: path.to_owned(),
-                has_count,
-                has_for_each,
-                index: None,
-            });
-        }
-
-        // Parse modules with improved regex pattern
-        let module_regex = Regex::new(r#"(?m)^\s*module\s+"([^"]+)"\s*\{(?s:.*?)\n\s*\}"#)
-            .map_err(TfocusError::RegexError)?;
-
-        for cap in module_regex.captures_iter(&content) {
-            let full_block = cap.get(0).unwrap().as_str();
-            let has_count = full_block.contains("count =") || full_block.contains("count=");
-            let has_for_each =
-                full_block.contains("for_each =") || full_block.contains("for_each=");
-
-            self.resources.push(Resource {
-                resource_type: String::new(),
-                name: cap[1].to_string(),
-                is_module: true,
-                file_path: path.to_owned(),
-                has_count,
-                has_for_each,
+                has_count: has_attribute("count"),
+                has_for_each: has_attribute("for_each"),
                 index: None,
             });
         }
@@ -133,25 +104,14 @@ impl TerraformProject {
         files
     }
 
-    /// Returns a list of module names
-    pub fn get_modules(&self) -> Vec<String> {
-        let mut modules: Vec<String> = self
-            .resources
-            .iter()
-            .filter(|r| r.is_module)
-            .map(|r| r.name.clone())
-            .collect();
-        modules.sort();
-        modules.dedup();
-        modules
-    }
-
     /// Returns all resources in the project
     pub fn get_all_resources(&self) -> Vec<Resource> {
         let mut resources = self.resources.clone();
         resources.sort_by(|a, b| {
             if a.is_module == b.is_module {
-                a.full_name().cmp(&b.full_name())
+                a.full_name()
+                    .cmp(&b.full_name())
+                    .then_with(|| a.file_path.cmp(&b.file_path))
             } else {
                 b.is_module.cmp(&a.is_module)
             }
@@ -168,18 +128,7 @@ impl TerraformProject {
                 .filter(|r| &r.file_path == path)
                 .cloned()
                 .collect(),
-            Target::Module(module_name) => self
-                .resources
-                .iter()
-                .filter(|r| r.is_module && &r.name == module_name)
-                .cloned()
-                .collect(),
-            Target::Resource(resource_type, name) => self
-                .resources
-                .iter()
-                .filter(|r| !r.is_module && &r.resource_type == resource_type && &r.name == name)
-                .cloned()
-                .collect(),
+            Target::Declaration(resource) => vec![resource.clone()],
         }
     }
 }
@@ -306,16 +255,9 @@ mod tests {
 
         let by_file = project.get_resources_by_target(&Target::File(file_path.clone()));
         assert_eq!(by_file.len(), 2, "Expected two resources in the file");
-
-        let by_resource = project.get_resources_by_target(&Target::Resource(
-            "aws_instance".to_string(),
-            "web".to_string(),
-        ));
-        assert_eq!(by_resource.len(), 1, "Expected one matching resource");
-        assert!(by_resource[0].has_count, "Resource should have count");
-
-        let by_module = project.get_resources_by_target(&Target::Module("app".to_string()));
-        assert_eq!(by_module.len(), 1, "Expected one matching module");
-        assert!(by_module[0].is_module, "Resource should be a module");
+        for declaration in by_file {
+            let target = Target::Declaration(declaration.clone());
+            assert_eq!(project.get_resources_by_target(&target), vec![declaration]);
+        }
     }
 }
