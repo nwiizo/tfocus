@@ -6,9 +6,9 @@ use crossterm::{
     style::{self, Stylize},
     terminal::{self, ClearType},
 };
-use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
-use std::io::{stdout, Write};
+use fuzzy_matcher::skim::SkimMatcherV2;
+use std::io::{Write, stdout};
 
 pub struct SelectItem<T> {
     pub display: String,     // 表示用の文字列
